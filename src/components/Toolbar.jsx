@@ -74,9 +74,10 @@ const Toolbar = ({ onVideoLoad, onImagesLoad, onLoadAnnotations, onPrevFrame, on
         Video
       <input
         type="file"
-        accept="video/*"
+        accept="video/mp4,video/avi,video/mov,video/mkv,video/wmv,video/flv,video/webm,video/*"
           onChange={handleVideoChange}
           style={{ display: 'inline-block', marginLeft: 4 }}
+          title="Supports MP4, AVI, MOV, MKV, WMV, FLV, WebM and other formats. Automatic conversion to MP4 H.264 available."
         />
       </label>
       <button
