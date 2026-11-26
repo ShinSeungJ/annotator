@@ -86,6 +86,11 @@ const VideoPlayer = forwardRef(({
   setCurrentSkeletonId,
   setCurrentBboxId,
   showKeypointLabels,
+  onPrevFrame,
+  onNextFrame,
+  totalFrames,
+  zoomState,
+  setZoomState,
 }, ref) => {
   const drawing = useRef(false);
   const startPoint = useRef(null);
@@ -171,6 +176,49 @@ const VideoPlayer = forwardRef(({
   const draggingMultiObjectsMA = useRef(false); // True when dragging multiple objects in MA mode
   const multiObjectDragStartMA = useRef(null); // Starting drag position
   const multiObjectOriginalPositionsMA = useRef(new Map()); // Original positions of all selected objects
+
+  // Sync zoom state from props on frame change
+  useEffect(() => {
+    if (zoomState && imageRef.current) {
+      // Apply saved zoom state when frame changes
+      const applyZoomState = () => {
+        scale.current = zoomState.scale;
+        offset.current = { ...zoomState.offset };
+        draw();
+      };
+      
+      // Small delay to ensure image is fully processed
+      setTimeout(applyZoomState, 10);
+    }
+  }, [currentFrame, zoomState]);
+
+  // Cleanup timeout on unmount
+  useEffect(() => {
+    return () => {
+      if (updateZoomStateTimeout.current) {
+        clearTimeout(updateZoomStateTimeout.current);
+      }
+    };
+  }, []);
+
+  // Update zoom state function - debounced to avoid lag during fast zooming
+  const updateZoomStateTimeout = useRef(null);
+  const updateZoomState = () => {
+    if (setZoomState) {
+      // Clear any pending update
+      if (updateZoomStateTimeout.current) {
+        clearTimeout(updateZoomStateTimeout.current);
+      }
+      
+      // Debounce the state update to avoid lag during fast zooming
+      updateZoomStateTimeout.current = setTimeout(() => {
+        setZoomState({
+          scale: scale.current,
+          offset: { ...offset.current }
+        });
+      }, 100); // Only update state after user stops zooming for 100ms
+    }
+  };
 
   // Helper function to clear all selections and hover states
   const clearAllSelections = () => {
@@ -1871,25 +1919,33 @@ const VideoPlayer = forwardRef(({
     img.onload = () => {
       imageRef.current = img;
       
-      // Auto-fit image to container when first loaded
-      const container = containerRef.current;
-      if (container) {
-        const containerW = container.clientWidth;
-        const containerH = container.clientHeight;
-        const imgW = img.naturalWidth;
-        const imgH = img.naturalHeight;
-        
-        // Calculate scale to fit entire image in container
-        const scaleToFit = Math.min(containerW / imgW, containerH / imgH);
-        
-        // Apply the fit scale and center the image
-        scale.current = scaleToFit;
-        offset.current = { x: 0, y: 0 }; // Center the image
+      // Only auto-fit if no zoom state is preserved
+      const shouldAutoFit = !zoomState;
+      
+      if (shouldAutoFit) {
+        // Auto-fit image to container when first loaded
+        const container = containerRef.current;
+        if (container) {
+          const containerW = container.clientWidth;
+          const containerH = container.clientHeight;
+          const imgW = img.naturalWidth;
+          const imgH = img.naturalHeight;
+          
+          // Calculate scale to fit entire image in container
+          const scaleToFit = Math.min(containerW / imgW, containerH / imgH);
+          
+          // Apply the fit scale and center the image
+          scale.current = scaleToFit;
+          offset.current = { x: 0, y: 0 }; // Center the image
+          
+          // Update the zoom state to reflect the auto-fit
+          updateZoomState();
+        }
       }
       
       draw();
     };
-  }, [imageUrl]);
+  }, [imageUrl, zoomState]);
 
   // Redraw when annotations change
   useEffect(() => {
@@ -2652,6 +2708,7 @@ const VideoPlayer = forwardRef(({
         const dy = e.clientY - panStart.current.y;
         offset.current.x = offsetStart.current.x + dx;
         offset.current.y = offsetStart.current.y + dy;
+        updateZoomState();
         draw();
       } else if (mode === 'bbox' && drawing.current) {
         // Update box being drawn
@@ -4477,51 +4534,49 @@ const VideoPlayer = forwardRef(({
         lastDoubleClickTime.current = currentTime;
         lastDoubleClickKeypoint.current = keypointKey;
         
-        // Set processing flag to prevent React from applying the same change multiple times
-        processingDoubleClick.current = true;
-        
-        setAnnotations(prev => {
-          // If we're already processing this double-click, return unchanged state
-          if (!processingDoubleClick.current) {
-            return prev;
-          }
+        if (multiAnimalMode) {
+          // MULTI-ANIMAL MODE: Use the processing flag system (works fine)
+          processingDoubleClick.current = true;
           
-          // Mark as processed to prevent subsequent calls
-          processingDoubleClick.current = false;
-          
-          const next = [...prev];
-          const ann = next[currentFrame] || {};
-          
-          if (multiAnimalMode) {
-            // Multi-animal mode: update visibility in the appropriate skeleton
-            // Use the exact same visibility cycling logic as single-animal mode
-            const skeletons = ann.skeletons ? [...ann.skeletons] : [];
-            const { skeletonId, idx } = keypointResult;
+          setAnnotations(prev => {
+            // If we're already processing this double-click, return unchanged state
+            if (!processingDoubleClick.current) {
+              return prev;
+            }
             
-            // Find and update in completed skeletons
-            const skeletonIndex = skeletons.findIndex(s => s.id === skeletonId);
-            if (skeletonIndex >= 0) {
-              if (!skeletons[skeletonIndex].visibilities) {
-                skeletons[skeletonIndex].visibilities = Array(keypointLabels.length).fill(2);
+            // Mark as processed to prevent subsequent calls
+            processingDoubleClick.current = false;
+            
+            const next = [...prev];
+            const ann = next[currentFrame] || {};
+            
+            // Multi-animal mode: update visibility in the appropriate skeleton
+            const skeletons = ann.skeletons ? [...ann.skeletons] : [];
+            const { skeletonId, idx, objectType, objectIndex } = keypointResult;
+            
+            // Handle completed skeletons using exact objectIndex to support duplicate IDs
+            if (objectType === 'completed_skeleton' && objectIndex !== null && objectIndex < skeletons.length) {
+              if (!skeletons[objectIndex].visibilities) {
+                skeletons[objectIndex].visibilities = Array(keypointLabels.length).fill(2);
               }
-              const vis = skeletons[skeletonIndex].visibilities[idx];
+              const vis = skeletons[objectIndex].visibilities[idx];
               // Cycle through visibility states: visible (2) → hidden (1) → not labeled (0) → visible (2)
               if (vis === 2) {
-                skeletons[skeletonIndex].visibilities[idx] = 1; // visible → hidden
+                skeletons[objectIndex].visibilities[idx] = 1; // visible → hidden
               } else if (vis === 1) {
-                skeletons[skeletonIndex].visibilities[idx] = 0; // hidden → not labeled
+                skeletons[objectIndex].visibilities[idx] = 0; // hidden → not labeled
               } else {
-                skeletons[skeletonIndex].visibilities[idx] = 2; // not labeled → visible
+                skeletons[objectIndex].visibilities[idx] = 2; // not labeled → visible
               }
               next[currentFrame] = { 
                 ...ann, 
                 skeletons: skeletons,
-                // Preserve other fields explicitly like single-animal mode does
+                // Preserve other fields explicitly
                 keypoints: ann.keypoints ? [...ann.keypoints] : null,
                 visibilities: ann.visibilities ? [...ann.visibilities] : null,
                 bboxes: ann.bboxes ? [...ann.bboxes] : undefined
               };
-            } else if (ann.skeletonId === skeletonId || (ann.skeletonId === undefined && skeletonId === currentSkeletonId)) {
+            } else if (objectType === 'working_skeleton' || (ann.skeletonId === skeletonId || (ann.skeletonId === undefined && skeletonId === currentSkeletonId))) {
               // Update current working skeleton
               const workingVisibilities = ann.visibilities ? [...ann.visibilities] : Array(keypointLabels.length).fill(2);
               const vis = workingVisibilities[idx];
@@ -4536,42 +4591,54 @@ const VideoPlayer = forwardRef(({
               next[currentFrame] = { 
                 ...ann, 
                 visibilities: workingVisibilities,
-                // Preserve other fields explicitly like single-animal mode does
+                // Preserve other fields explicitly
                 keypoints: ann.keypoints ? [...ann.keypoints] : null,
                 skeletons: ann.skeletons ? [...ann.skeletons] : undefined,
                 bboxes: ann.bboxes ? [...ann.bboxes] : undefined
               };
             }
-          } else {
+            
+            return next;
+          });
+          
+          // Force immediate redraw after state update for multi-animal mode
+          setTimeout(() => {
+            draw();
+            processingDoubleClick.current = false;
+            saveToUndoStack && saveToUndoStack();
+          }, 0);
+        } else {
+          // SINGLE ANIMAL MODE: Direct update without processing flag (to fix rendering issue)
+          setAnnotations(prev => {
+            const next = [...prev];
+            const ann = next[currentFrame] || {};
+            
             // Single animal mode: update current visibilities
-          const vis = (ann.visibilities || Array(keypointLabels.length).fill(2)).slice();
+            const vis = (ann.visibilities || Array(keypointLabels.length).fill(2)).slice();
             const { idx } = keypointResult;
+            
+            // Cycle through visibility states: visible (2) → hidden (1) → not labeled (0) → visible (2)
+            if (vis[idx] === 2) {
+              vis[idx] = 1; // visible → hidden
+            } else if (vis[idx] === 1) {
+              vis[idx] = 0; // hidden → not labeled
+            } else {
+              vis[idx] = 2; // not labeled → visible
+            }
+            
+            next[currentFrame] = { 
+              ...ann, 
+              keypoints: (ann.keypoints || Array(keypointLabels.length).fill(null)).slice(), 
+              visibilities: vis 
+            };
+            
+            return next;
+          });
           
-          // Cycle through visibility states: visible (2) → hidden (1) → not labeled (0) → visible (2)
-          if (vis[idx] === 2) {
-            vis[idx] = 1; // visible → hidden
-          } else if (vis[idx] === 1) {
-            vis[idx] = 0; // hidden → not labeled
-          } else {
-            vis[idx] = 2; // not labeled → visible
-          }
-          
-          next[currentFrame] = { 
-            ...ann, 
-            keypoints: (ann.keypoints || Array(keypointLabels.length).fill(null)).slice(), 
-            visibilities: vis 
-          };
-          }
-          
-          return next;
-        });
-        
-        // Force immediate redraw after state update
-        setTimeout(() => {
+          // Immediate redraw for single animal mode (no setTimeout needed)
           draw();
-          processingDoubleClick.current = false;
           saveToUndoStack && saveToUndoStack();
-        }, 0);
+        }
       }
     };
 
@@ -4610,15 +4677,27 @@ const VideoPlayer = forwardRef(({
       offset.current.x += deltaX;
       offset.current.y += deltaY;
       
+      updateZoomState();
       draw();
     };
 
     // Keyboard
     const handleKeyDown = (e) => {
+      // Check if user is typing in an input field
+      const isInputFocused = e.target.tagName === 'INPUT' || 
+                            e.target.tagName === 'TEXTAREA' || 
+                            e.target.isContentEditable;
+      
       if (e.code === 'Space') {
         e.preventDefault();
         spacePressed.current = true;
         canvas.style.cursor = 'grab';
+      } else if (e.key === 'ArrowLeft' && !isInputFocused && onPrevFrame) {
+        e.preventDefault();
+        onPrevFrame();
+      } else if (e.key === 'ArrowRight' && !isInputFocused && onNextFrame) {
+        e.preventDefault();
+        onNextFrame();
       } else if (e.key === 'Escape') {
         if (setMode) setMode(null);
         // Clear all selections on escape
