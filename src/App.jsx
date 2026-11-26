@@ -8,7 +8,7 @@ function App() {
   return (
     <div className={`app-container ${darkMode ? 'dark-theme' : ''}`}>
       <div className="App">
-        <h1>Annotator</h1>
+        <h1>Keypoint Annotator</h1>
         <VideoAnnotator darkMode={darkMode} setDarkMode={setDarkMode} />
       </div>
     </div>

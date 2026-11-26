@@ -49,6 +49,13 @@
   transition: color 0.3s ease;
 }
 
+.App h1 {
+  font-size: 2.5rem; /* Bigger than Material-UI h4 */
+  font-weight: bold; /* Make it bold */
+  line-height: 1.2;
+  margin: 0 0 1rem 0;
+}
+
 body, h1, h2, h3, h4, h5, h6, label, span, p, button, input {
   color: var(--text-primary);
   transition: color 0.3s ease;
