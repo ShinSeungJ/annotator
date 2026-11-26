@@ -3,6 +3,7 @@ import VideoPlayer from './VideoPlayer';
 import Toolbar from './Toolbar';
 import '../styles/VideoAnnotator.css';
 import JSZip from 'jszip';
+import { videoConverter } from '../utils/videoConverter';
 
 // Keypoint configurations
 const KEYPOINT_CONFIGS = {
@@ -45,6 +46,26 @@ const KEYPOINT_CONFIGS = {
       [9, 8], // Base Tail - Right Rear Paw
       [9, 10], // Base Tail - Mid Tail
       [10, 11], // Mid Tail - Tip Tail
+    ]
+  },
+  'oft_11kpt': {
+    name: 'OFT 11kpt',
+    keypoints: [
+      'Nose', 'Left Ear', 'Right Ear', 'Body Center', 'Left Forepaw', 'Right Forepaw',
+      'Tail Base', 'Left Hindpaw', 'Right Hindpaw', 'Tail Middle', 'Tail Tip'
+    ],
+    skeleton: [
+      [0, 1], // Nose - Left Ear
+      [0, 2], // Nose - Right Ear
+      [1, 3], // Left Ear - Body Center
+      [2, 3], // Right Ear - Body Center
+      [3, 4], // Body Center - Left Forepaw
+      [3, 5], // Body Center - Right Forepaw
+      [3, 6], // Body Center - Tail Base
+      [6, 7], // Tail Base - Left Hindpaw
+      [6, 8], // Tail Base - Right Hindpaw
+      [6, 9], // Tail Base - Tail Middle
+      [9, 10], // Tail Middle - Tail Tip
     ]
   }
 };
@@ -102,6 +123,13 @@ const VideoAnnotator = ({ darkMode, setDarkMode }) => {
   // Keypoint labels visibility toggle
   const [showKeypointLabels, setShowKeypointLabels] = useState(true);
   
+  // YOLO Keypoint Detection state
+  const [isDetectingKeypoints, setIsDetectingKeypoints] = useState(false);
+  const [detectionError, setDetectionError] = useState('');
+  
+  // Zoom and pan state - maintain across frames
+  const [zoomState, setZoomState] = useState(null);
+  
   // Selected keypoints ref
   const selectedKeypoints = useRef(new Set());
   
@@ -112,6 +140,8 @@ const VideoAnnotator = ({ darkMode, setDarkMode }) => {
   // Multi-animal mode state
   const [showModal, setShowModal] = useState(false);
   const [videoMeta, setVideoMeta] = useState({ fps: 30, duration: 0 });
+  const [customFps, setCustomFps] = useState(30); // User-editable FPS
+  const [fpsAutoDetected, setFpsAutoDetected] = useState(30); // Store original detected FPS
   const [stride, setStride] = useState(1);
   const [targetFrames, setTargetFrames] = useState(0);
   const [inputMode, setInputMode] = useState('stride'); // 'stride' or 'frames'
@@ -126,6 +156,14 @@ const VideoAnnotator = ({ darkMode, setDarkMode }) => {
   const [loadImageDirectory, setLoadImageDirectory] = useState('');
   const [loadLabelDirectory, setLoadLabelDirectory] = useState('');
   const [loadError, setLoadError] = useState('');
+  
+  // Video conversion state
+  const [showConversionModal, setShowConversionModal] = useState(false);
+  const [conversionProgress, setConversionProgress] = useState(0);
+  const [conversionMessage, setConversionMessage] = useState('');
+  const [isConverting, setIsConverting] = useState(false);
+  const [conversionError, setConversionError] = useState('');
+  const [pendingConversionFile, setPendingConversionFile] = useState(null);
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
   const hiddenVideoRef = useRef(null);
@@ -272,12 +310,89 @@ const VideoAnnotator = ({ darkMode, setDarkMode }) => {
     setMultiAnimalRedoStack([]); // Clear redo stack on new action
   };
 
-  // Handle video load: show modal for stride selection
-  const handleVideoLoad = (file) => {
-    const url = URL.createObjectURL(file);
-    setPendingVideo(file);
-    setPendingUrl(url);
-    setShowModal(true);
+  // Handle video load: check for conversion need, then show modal for stride selection
+  const handleVideoLoad = async (file) => {
+    try {
+      // Check if the video needs conversion
+      if (videoConverter.needsConversion(file)) {
+        // Show conversion confirmation
+        const shouldConvert = confirm(
+          `The selected video format (${file.name.split('.').pop().toUpperCase()}) may not be supported by your browser.\n\n` +
+          `Would you like to automatically convert it to MP4 H.264 format?\n\n` +
+          `File size: ${videoConverter.formatFileSize(file.size)}\n` +
+          `Estimated time: ~${videoConverter.estimateConversionTime(file.size)} seconds`
+        );
+        
+        if (shouldConvert) {
+          setPendingConversionFile(file);
+          setShowConversionModal(true);
+          setConversionProgress(0);
+          setConversionMessage('Preparing for conversion...');
+          setConversionError('');
+          
+          // Start conversion
+          await handleVideoConversion(file);
+          return;
+        } else {
+          // User declined conversion, try to use original file anyway
+          console.warn('User declined conversion. Attempting to use original file...');
+        }
+      }
+      
+      // Use original file or proceed normally
+      const url = URL.createObjectURL(file);
+      setPendingVideo(file);
+      setPendingUrl(url);
+      setShowModal(true);
+    } catch (error) {
+      console.error('Error in handleVideoLoad:', error);
+      alert('Error loading video: ' + error.message);
+    }
+  };
+
+  // Handle video conversion
+  const handleVideoConversion = async (file) => {
+    setIsConverting(true);
+    setConversionError('');
+    
+    try {
+      const result = await videoConverter.convertToMP4(file, (progress) => {
+        setConversionMessage(progress.message);
+        
+        // Update progress bar (rough estimation since FFmpeg doesn't provide exact percentage)
+        if (progress.type === 'loaded') {
+          setConversionProgress(10);
+        } else if (progress.type === 'progress') {
+          // Increment progress gradually (this is a rough estimate)
+          setConversionProgress(prev => Math.min(90, prev + 2));
+        } else if (progress.type === 'complete') {
+          setConversionProgress(100);
+        }
+      });
+      
+      if (result.success) {
+        // Conversion successful, proceed with converted file
+        setConversionMessage(`Conversion completed! Size: ${videoConverter.formatFileSize(result.originalSize)} → ${videoConverter.formatFileSize(result.convertedSize)}`);
+        
+        // Wait a moment to show completion message
+        setTimeout(() => {
+          setShowConversionModal(false);
+          setIsConverting(false);
+          
+          // Proceed with the converted file
+          const url = URL.createObjectURL(result.file);
+          setPendingVideo(result.file);
+          setPendingUrl(url);
+          setShowModal(true);
+        }, 2000);
+      } else {
+        throw new Error('Conversion failed');
+      }
+    } catch (error) {
+      setConversionError(`Conversion failed: ${error.message}`);
+      setIsConverting(false);
+      console.error('Video conversion error:', error);
+    }
   };
 
   // Handle load annotations
@@ -298,13 +413,17 @@ const VideoAnnotator = ({ darkMode, setDarkMode }) => {
     video.src = pendingUrl;
     video.onloadedmetadata = () => {
       const fps = video.webkitVideoDecodedByteCount ? 30 : (video.frameRate || 30); // fallback
-      const totalVideoFrames = Math.floor(video.duration * fps);
+      const detectedFps = video.fps || fps;
+      const totalVideoFrames = Math.floor(video.duration * detectedFps);
+      
       setVideoMeta({
-        fps: video.fps || fps,
+        fps: detectedFps,
         duration: video.duration,
         width: video.videoWidth,
         height: video.videoHeight,
       });
+      setFpsAutoDetected(detectedFps);
+      setCustomFps(detectedFps); // Initialize custom FPS with detected value
       setStride(1);
       setTargetFrames(totalVideoFrames); // Initialize with all frames
       setInputMode('stride'); // Default to stride mode
@@ -313,12 +432,35 @@ const VideoAnnotator = ({ darkMode, setDarkMode }) => {
     };
   }, [showModal, pendingUrl]);
 
+  // Handle custom FPS change - recalculate total frames and update other values
+  const handleCustomFpsChange = (newFps) => {
+    setCustomFps(newFps);
+    if (videoMeta.duration && newFps > 0) {
+      const totalVideoFrames = Math.floor(videoMeta.duration * newFps);
+      
+      // Update the video metadata with new FPS
+      setVideoMeta(prev => ({ ...prev, fps: newFps }));
+      
+      // Recalculate target frames or stride based on current input mode
+      if (inputMode === 'stride') {
+        const calculatedTargetFrames = Math.ceil(totalVideoFrames / stride);
+        setTargetFrames(calculatedTargetFrames);
+      } else {
+        const calculatedStride = Math.max(1, Math.floor(totalVideoFrames / targetFrames));
+        setStride(calculatedStride);
+      }
+      
+      // Update random frame count if it exceeds new total
+      setRandomFrameCount(Math.min(randomFrameCount, totalVideoFrames));
+    }
+  };
+
   // Handle stride change - update target frames
   const handleStrideChange = (newStride) => {
     setStride(newStride);
     setInputMode('stride');
-    if (videoMeta.duration && videoMeta.fps) {
-      const totalVideoFrames = Math.floor(videoMeta.duration * videoMeta.fps);
+    if (videoMeta.duration && customFps) {
+      const totalVideoFrames = Math.floor(videoMeta.duration * customFps);
       const calculatedTargetFrames = Math.ceil(totalVideoFrames / newStride);
       setTargetFrames(calculatedTargetFrames);
     }
@@ -328,8 +470,8 @@ const VideoAnnotator = ({ darkMode, setDarkMode }) => {
   const handleTargetFramesChange = (newTargetFrames) => {
     setTargetFrames(newTargetFrames);
     setInputMode('frames');
-    if (videoMeta.duration && videoMeta.fps && newTargetFrames > 0) {
-      const totalVideoFrames = Math.floor(videoMeta.duration * videoMeta.fps);
+    if (videoMeta.duration && customFps && newTargetFrames > 0) {
+      const totalVideoFrames = Math.floor(videoMeta.duration * customFps);
       const calculatedStride = Math.max(1, Math.floor(totalVideoFrames / newTargetFrames));
       setStride(calculatedStride);
     }
@@ -410,6 +552,24 @@ const VideoAnnotator = ({ darkMode, setDarkMode }) => {
     return () => window.removeEventListener('keydown', handleKeypointConfigModalKeyDown);
   }, [showKeypointConfigModal]);
 
+  // Handle ESC key for conversion modal
+  useEffect(() => {
+    if (!showConversionModal) return;
+    
+    const handleConversionModalKeyDown = (e) => {
+      if (e.key === 'Escape' && !isConverting) {
+        e.preventDefault();
+        setShowConversionModal(false);
+        setPendingConversionFile(null);
+        setConversionError('');
+        setConversionProgress(0);
+      }
+    };
+    
+    window.addEventListener('keydown', handleConversionModalKeyDown);
+    return () => window.removeEventListener('keydown', handleConversionModalKeyDown);
+  }, [showConversionModal, isConverting]);
+
   // Extract frames at stride, with progress and error handling
   const extractFrames = async () => {
     setExtracting(true);
@@ -420,7 +580,7 @@ const VideoAnnotator = ({ darkMode, setDarkMode }) => {
       video.src = pendingUrl;
       video.crossOrigin = 'anonymous';
       await new Promise(res => { video.onloadedmetadata = res; });
-      const fps = videoMeta.fps || 30;
+      const fps = customFps || 30; // Use custom FPS instead of detected FPS
       const duration = videoMeta.duration;
       const total = Math.floor(duration * fps);
       
@@ -770,7 +930,19 @@ const VideoAnnotator = ({ darkMode, setDarkMode }) => {
       if (i + 2 < parts.length) {
         const x = parseFloat(parts[i]) * imageWidth;
         const y = parseFloat(parts[i + 1]) * imageHeight;
-        const vis = parseInt(parts[i + 2]);
+        const visValue = parseFloat(parts[i + 2]);
+        
+        // Handle two cases: visibility values (0,1,2) and confidence values (0.0-1.0)
+        let vis;
+        if (visValue <= 1.0 && visValue > 0 && visValue !== Math.floor(visValue)) {
+          // This is a confidence value (decimal between 0-1)
+          // Convert to visibility: any confidence > 0 becomes visible (2)
+          vis = 2;
+        } else {
+          // This is a standard visibility value (0, 1, or 2)
+          vis = Math.round(visValue);
+        }
+        
         keypoints.push({ x, y });
         visibilities.push(vis);
       }
@@ -867,8 +1039,8 @@ const VideoAnnotator = ({ darkMode, setDarkMode }) => {
       if (parsed) {
         const { bbox, keypoints, visibilities, skeletonId } = parsed;
         
-        // Set all visibilities to 2 (visible)
-        const adjustedVisibilities = visibilities.map(() => 2);
+        // Preserve original visibilities from the YOLO file
+        const preservedVisibilities = visibilities || [];
         
         // Check if keypoints exist (not all zeros)
         const hasKeypoints = keypoints.some(pt => pt.x !== 0 || pt.y !== 0);
@@ -878,7 +1050,7 @@ const VideoAnnotator = ({ darkMode, setDarkMode }) => {
           skeletons.push({
             id: skeletonId,
             keypoints: keypoints,
-            visibilities: adjustedVisibilities
+            visibilities: preservedVisibilities
           });
         }
         
@@ -1076,10 +1248,7 @@ const VideoAnnotator = ({ darkMode, setDarkMode }) => {
             // Single animal mode: parse single YOLO line
             const parsed = parseYOLOLine(labelText, img.naturalWidth, img.naturalHeight);
             if (parsed) {
-              // Set all visibilities to 2
-              if (parsed.visibilities) {
-                parsed.visibilities = parsed.visibilities.map(() => 2);
-              }
+              // Preserve original visibilities from the YOLO file
               annotation = parsed;
             }
           }
@@ -1255,6 +1424,189 @@ const VideoAnnotator = ({ darkMode, setDarkMode }) => {
     
     // Reset input
     event.target.value = '';
+  };
+
+
+
+  // YOLO Keypoint Detection using Gradio Client
+  const detectKeypointsWithYOLO = async () => {
+    if (!imageUrls[currentFrame]) {
+      alert('No image loaded for current frame');
+      return;
+    }
+
+    setIsDetectingKeypoints(true);
+    setDetectionError('');
+
+    try {
+      // Import Gradio client
+      const { Client } = await import('@gradio/client');
+      
+      // Convert current frame image to blob
+      const response = await fetch(imageUrls[currentFrame]);
+      const imageBlob = await response.blob();
+      
+      // Determine mode based on current state
+      const detectionMode = multiAnimalMode ? "multi" : "single";
+      
+      console.log('Calling YOLO API with image blob:', imageBlob.size, 'bytes');
+      console.log('Detection mode:', detectionMode);
+      console.log('Using Hugging Face Space:', 'shinseungj/detect_kpts');
+      
+      // Create Gradio client
+      const client = await Client.connect('shinseungj/detect_kpts');
+      
+      // Call the predict function with mode parameter
+      const result = await client.predict('/predict', {
+        image: imageBlob,
+        mode: detectionMode
+      });
+      
+      console.log('Gradio API Response:', result);
+      
+      if (result && result.data && result.data[0] && result.data[0].success) {
+        // Save current state for undo
+        saveToUndoStack();
+        
+        if (multiAnimalMode && result.data[0].detections) {
+          // Multi-animal mode: Handle multiple detections with both keypoints and bboxes
+          const newAnnotation = {
+            skeletons: [],
+            bboxes: []
+          };
+          
+          result.data[0].detections.forEach((detection, detectionIndex) => {
+            const detectionId = detection.detection_id !== undefined ? detection.detection_id : detectionIndex;
+            
+            // Process keypoints
+            if (detection.keypoints && detection.keypoints.length > 0) {
+              const detectedKeypoints = new Array(keypointLabels.length).fill(null);
+              const detectedVisibilities = new Array(keypointLabels.length).fill(0);
+              
+              // Map detected keypoints to annotation slots
+              detection.keypoints.forEach(kp => {
+                if (kp.id < keypointLabels.length && kp.confidence > 0.3) {
+                  detectedKeypoints[kp.id] = {
+                    x: kp.x,
+                    y: kp.y
+                  };
+                  detectedVisibilities[kp.id] = 2; // Mark as visible
+                }
+              });
+              
+              // Add skeleton if any keypoints detected
+              if (detectedKeypoints.some(kp => kp !== null)) {
+                newAnnotation.skeletons.push({
+                  id: detectionId,
+                  keypoints: detectedKeypoints,
+                  visibilities: detectedVisibilities
+                });
+              }
+            }
+            
+            // Process bounding box
+            if (detection.bbox && detection.bbox.confidence > 0.3) {
+              const bbox = detection.bbox;
+              // Convert from x1,y1,x2,y2 to x,y,width,height format
+              const bboxArray = [
+                bbox.x1,
+                bbox.y1,
+                bbox.x2 - bbox.x1, // width
+                bbox.y2 - bbox.y1  // height
+              ];
+              
+              newAnnotation.bboxes.push({
+                id: detectionId,
+                bbox: bboxArray
+              });
+            }
+          });
+          
+          // Update annotations with all detected animals
+          setAnnotations(prev => {
+            const next = [...prev];
+            const currentAnn = next[currentFrame] || {};
+            
+            next[currentFrame] = {
+              ...currentAnn,
+              ...newAnnotation
+            };
+            
+            return next;
+          });
+          
+          console.log(`Detected ${result.data[0].detections.length} animals with YOLO model (keypoints + bboxes)`);
+          
+        } else {
+          // Single animal mode: Handle single detection with both keypoints and bbox
+          const detectedKeypoints = new Array(keypointLabels.length).fill(null);
+          const detectedVisibilities = new Array(keypointLabels.length).fill(0);
+          let detectedBbox = null;
+          
+          // Process keypoints
+          const keypoints = Array.isArray(result.data[0].keypoints) ? result.data[0].keypoints : [];
+          keypoints.forEach(kp => {
+            if (kp.id < keypointLabels.length && kp.confidence > 0.3) {
+              detectedKeypoints[kp.id] = {
+                x: kp.x,
+                y: kp.y
+              };
+              detectedVisibilities[kp.id] = 2; // Mark as visible
+            }
+          });
+          
+          // Process bounding box
+          if (result.data[0].bbox && result.data[0].bbox.confidence > 0.3) {
+            const bbox = result.data[0].bbox;
+            // Convert from x1,y1,x2,y2 to x,y,width,height format
+            detectedBbox = [
+              bbox.x1,
+              bbox.y1,
+              bbox.x2 - bbox.x1, // width
+              bbox.y2 - bbox.y1  // height
+            ];
+          }
+          
+          // Update annotations with detected keypoints and bbox
+          setAnnotations(prev => {
+            const next = [...prev];
+            const currentAnn = next[currentFrame] || {};
+            
+            const updatedAnn = { ...currentAnn };
+            
+            // Add keypoints if detected
+            if (detectedKeypoints.some(kp => kp !== null)) {
+              updatedAnn.keypoints = detectedKeypoints;
+              updatedAnn.visibilities = detectedVisibilities;
+              updatedAnn.skeletonId = currentAnn.skeletonId || 0;
+            }
+            
+            // Add bbox if detected
+            if (detectedBbox) {
+              updatedAnn.bbox = detectedBbox;
+              updatedAnn.bboxId = currentAnn.bboxId || 0;
+            }
+            
+            next[currentFrame] = updatedAnn;
+            
+            return next;
+          });
+          
+          const keypointCount = keypoints.length;
+          const bboxDetected = detectedBbox ? 1 : 0;
+          console.log(`Detected ${keypointCount} keypoints and ${bboxDetected} bbox with YOLO model`);
+        }
+        
+      } else {
+        throw new Error(result?.data?.[0]?.error || 'No keypoints detected');
+      }
+      
+    } catch (error) {
+      console.error('YOLO detection error:', error);
+      setDetectionError('Failed to detect keypoints: ' + error.message);
+    } finally {
+      setIsDetectingKeypoints(false);
+    }
   };
 
   // Validate ID consistency across all annotations
@@ -2120,7 +2472,31 @@ const VideoAnnotator = ({ darkMode, setDarkMode }) => {
               <>
                 <h2 style={{ color: '#111' }}>Video Frame Extraction</h2>
                 <div style={{ color: '#111', marginBottom: 12 }}>
-                  <div>FPS: <b>{videoMeta.fps}</b></div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+                    <label style={{ fontWeight: 'bold', color: '#000' }}>FPS:</label>
+                    <input
+                      type="number"
+                      min={0.1}
+                      max={1000}
+                      step={0.1}
+                      value={customFps}
+                      onChange={e => handleCustomFpsChange(Math.max(0.1, Number(e.target.value) || 0.1))}
+                      style={{ 
+                        width: 80, 
+                        padding: '4px 8px', 
+                        border: '2px solid #2196f3', 
+                        borderRadius: 4,
+                        fontSize: 14,
+                        backgroundColor: '#f9f9f9',
+                        color: '#333'
+                      }}
+                    />
+                    {customFps !== fpsAutoDetected && (
+                      <span style={{ fontSize: 12, color: '#666' }}>
+                        (manual)
+                      </span>
+                    )}
+                  </div>
                   <div>Duration: <b>{videoMeta.duration.toFixed(2)}s</b></div>
                   <div style={{ marginTop: 12 }}>
                     <label style={{ display: 'block', marginBottom: 8, color: '#111' }}>Stride (frames):</label>
@@ -2128,7 +2504,7 @@ const VideoAnnotator = ({ darkMode, setDarkMode }) => {
                       <input
                         type="range"
                         min={1}
-                        max={Math.max(1, Math.floor(videoMeta.duration * videoMeta.fps))}
+                        max={Math.max(1, Math.floor(videoMeta.duration * customFps))}
                         value={stride}
                         onChange={e => handleStrideChange(Number(e.target.value))}
                         style={{ width: 180 }}
@@ -2136,7 +2512,7 @@ const VideoAnnotator = ({ darkMode, setDarkMode }) => {
                       <input
                         type="number"
                         min={1}
-                        max={Math.max(1, Math.floor(videoMeta.duration * videoMeta.fps))}
+                        max={Math.max(1, Math.floor(videoMeta.duration * customFps))}
                         value={stride}
                         onChange={e => handleStrideChange(Math.max(1, Number(e.target.value) || 1))}
                         style={{ 
@@ -2156,7 +2532,7 @@ const VideoAnnotator = ({ darkMode, setDarkMode }) => {
                     <input
                       type="number"
                       min={1}
-                      max={Math.max(1, Math.floor(videoMeta.duration * videoMeta.fps))}
+                      max={Math.max(1, Math.floor(videoMeta.duration * customFps))}
                       value={targetFrames}
                       onChange={e => handleTargetFramesChange(Math.max(1, Number(e.target.value) || 1))}
                       style={{ 
@@ -2176,14 +2552,38 @@ const VideoAnnotator = ({ darkMode, setDarkMode }) => {
               <>
                 <h2 style={{ color: '#111' }}>🎲 Random Frame Sampling</h2>
                 <div style={{ color: '#111', marginBottom: 12 }}>
-                  <div>FPS: <b>{videoMeta.fps}</b></div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+                    <label style={{ fontWeight: 'bold', color: '#000' }}>FPS:</label>
+                    <input
+                      type="number"
+                      min={0.1}
+                      max={1000}
+                      step={0.1}
+                      value={customFps}
+                      onChange={e => handleCustomFpsChange(Math.max(0.1, Number(e.target.value) || 0.1))}
+                      style={{ 
+                        width: 80, 
+                        padding: '4px 8px', 
+                        border: '2px solid #2196f3', 
+                        borderRadius: 4,
+                        fontSize: 14,
+                        backgroundColor: '#f9f9f9',
+                        color: '#333'
+                      }}
+                    />
+                    {customFps !== fpsAutoDetected && (
+                      <span style={{ fontSize: 12, color: '#666' }}>
+                        (manual)
+                      </span>
+                    )}
+                  </div>
                   <div>Duration: <b>{videoMeta.duration.toFixed(2)}s</b></div>
                   <div style={{ marginTop: 16, display: 'flex', alignItems: 'center', gap: 8 }}>
                     <label style={{ color: '#111', fontWeight: 'bold' }}>Frames to sample:</label>
                     <input
                       type="number"
                       min={1}
-                      max={Math.max(1, Math.floor(videoMeta.duration * videoMeta.fps))}
+                      max={Math.max(1, Math.floor(videoMeta.duration * customFps))}
                       value={randomFrameCount}
                       onChange={e => handleRandomFrameCountChange(Math.max(1, Number(e.target.value) || 1))}
                       style={{ 
@@ -2509,6 +2909,182 @@ const VideoAnnotator = ({ darkMode, setDarkMode }) => {
         </div>
       )}
       
+      {showConversionModal && (
+        <div style={{
+          position: 'fixed',
+          top: 0,
+          left: 0,
+          width: '100vw',
+          height: '100vh',
+          background: 'rgba(0,0,0,0.6)',
+          zIndex: 1000,
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+        }}>
+          <div style={{ 
+            background: 'white', 
+            padding: 32, 
+            borderRadius: 12, 
+            minWidth: 500,
+            maxWidth: '80vw',
+            boxShadow: '0 10px 25px rgba(0,0,0,0.2)'
+          }}>
+            <h2 style={{ color: '#111', marginBottom: 24, display: 'flex', alignItems: 'center', gap: 8 }}>
+              🎬 Converting Video to MP4 H.264
+            </h2>
+            
+            {pendingConversionFile && (
+              <div style={{ marginBottom: 20 }}>
+                <div style={{ color: '#666', fontSize: '0.9rem', marginBottom: 8 }}>
+                  <strong>File:</strong> {pendingConversionFile.name}
+                </div>
+                <div style={{ color: '#666', fontSize: '0.9rem', marginBottom: 8 }}>
+                  <strong>Size:</strong> {videoConverter.formatFileSize(pendingConversionFile.size)}
+                </div>
+                <div style={{ color: '#666', fontSize: '0.9rem' }}>
+                  <strong>Estimated time:</strong> ~{videoConverter.estimateConversionTime(pendingConversionFile.size)} seconds
+                </div>
+              </div>
+            )}
+            
+            {/* Progress Bar */}
+            <div style={{ marginBottom: 16 }}>
+              <div style={{ 
+                width: '100%', 
+                background: '#e0e0e0', 
+                borderRadius: 8, 
+                height: 16, 
+                overflow: 'hidden',
+                marginBottom: 8
+              }}>
+                <div style={{ 
+                  width: conversionProgress + '%', 
+                  background: isConverting 
+                    ? (conversionProgress < 100 ? '#2196f3' : '#4caf50')
+                    : '#ff9800', 
+                  height: 16, 
+                  borderRadius: 8,
+                  transition: 'width 0.3s ease, background-color 0.3s ease'
+                }}></div>
+              </div>
+              <div style={{ 
+                color: '#111', 
+                fontSize: '0.9rem', 
+                textAlign: 'center',
+                fontWeight: 500
+              }}>
+                {conversionProgress}% - {conversionMessage}
+              </div>
+            </div>
+            
+            {/* Error Display */}
+            {conversionError && (
+              <div style={{ 
+                color: '#d32f2f', 
+                background: '#ffebee', 
+                padding: 12, 
+                borderRadius: 6, 
+                marginBottom: 16,
+                border: '1px solid #ffcdd2'
+              }}>
+                <strong>Error:</strong> {conversionError}
+              </div>
+            )}
+            
+            {/* Info Text */}
+            {isConverting && (
+              <div style={{ 
+                color: '#666', 
+                fontSize: '0.85rem', 
+                textAlign: 'center',
+                fontStyle: 'italic',
+                marginBottom: 16
+              }}>
+                Please wait while we convert your video to a web-compatible format...
+              </div>
+            )}
+            
+            {/* Action Buttons */}
+            <div style={{ display: 'flex', gap: 12, justifyContent: 'flex-end' }}>
+              {conversionError && (
+                <button
+                  onClick={() => {
+                    setShowConversionModal(false);
+                    setPendingConversionFile(null);
+                    setConversionError('');
+                    setConversionProgress(0);
+                    setConversionMessage('');
+                    
+                    // Try to proceed with original file
+                    if (pendingConversionFile) {
+                      const url = URL.createObjectURL(pendingConversionFile);
+                      setPendingVideo(pendingConversionFile);
+                      setPendingUrl(url);
+                      setShowModal(true);
+                    }
+                  }}
+                  style={{ 
+                    color: '#111', 
+                    background: '#fff3e0', 
+                    border: '1px solid #ff9800', 
+                    padding: '8px 24px', 
+                    borderRadius: 6, 
+                    fontWeight: 600,
+                    cursor: 'pointer'
+                  }}
+                >
+                  Use Original File
+                </button>
+              )}
+              
+              {!isConverting && !conversionError && (
+                <button
+                  onClick={() => {
+                    setShowConversionModal(false);
+                    setPendingConversionFile(null);
+                    setConversionError('');
+                    setConversionProgress(0);
+                    setConversionMessage('');
+                  }}
+                  style={{ 
+                    color: '#666', 
+                    background: '#fff', 
+                    border: '1px solid #ccc', 
+                    padding: '8px 24px', 
+                    borderRadius: 6, 
+                    fontWeight: 600,
+                    cursor: 'pointer'
+                  }}
+                >
+                  Cancel
+                </button>
+              )}
+              
+              {conversionProgress === 100 && !conversionError && (
+                <button
+                  onClick={() => {
+                    // This will be handled automatically by the timeout in handleVideoConversion
+                  }}
+                  disabled
+                  style={{ 
+                    color: '#fff', 
+                    background: '#4caf50', 
+                    border: '1px solid #4caf50', 
+                    padding: '8px 24px', 
+                    borderRadius: 6, 
+                    fontWeight: 600,
+                    cursor: 'default'
+                  }}
+                >
+                  ✓ Complete
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+      
       {/* Dark Mode Button - OUTSIDE media area, positioned above top-right */}
       <div style={{ 
         position: 'relative', 
@@ -2570,7 +3146,57 @@ const VideoAnnotator = ({ darkMode, setDarkMode }) => {
           >
             ⚙️ Keypoint Settings
           </button>
+          <button
+            onClick={detectKeypointsWithYOLO}
+            disabled={isDetectingKeypoints || !imageUrls[currentFrame]}
+            style={{
+              background: isDetectingKeypoints ? 'rgba(255, 193, 7, 0.95)' : 'rgba(33, 150, 243, 0.95)',
+              border: isDetectingKeypoints ? '1px solid #ffc107' : '1px solid #2196f3',
+              borderRadius: 6,
+              padding: '6px 12px',
+              fontWeight: 600,
+              color: '#fff',
+              cursor: isDetectingKeypoints || !imageUrls[currentFrame] ? 'not-allowed' : 'pointer',
+              fontSize: '0.85rem',
+              boxShadow: '0 1px 4px rgba(0,0,0,0.1)',
+              opacity: !imageUrls[currentFrame] ? 0.5 : 1
+            }}
+            title={!imageUrls[currentFrame] ? 'Load an image first' : 'Detect keypoints using YOLO model from Hugging Face'}
+          >
+            {isDetectingKeypoints ? '⏳ Detecting...' : '🎯 Detect Keypoints'}
+          </button>
         </div>
+
+        {/* YOLO Detection Error Display */}
+        {detectionError && (
+          <div style={{
+            background: '#ffebee',
+            border: '1px solid #f44336',
+            borderRadius: 4,
+            padding: '8px 12px',
+            margin: '8px 0',
+            color: '#d32f2f',
+            fontSize: '0.85rem',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '8px'
+          }}>
+            ⚠️ {detectionError}
+            <button
+              onClick={() => setDetectionError('')}
+              style={{
+                background: 'none',
+                border: 'none',
+                color: '#d32f2f',
+                cursor: 'pointer',
+                fontSize: '1rem',
+                marginLeft: 'auto'
+              }}
+            >
+              ✕
+            </button>
+          </div>
+        )}
 
         <div className="media-area-wrapper">
           <div className="media-area">
@@ -2617,6 +3243,11 @@ const VideoAnnotator = ({ darkMode, setDarkMode }) => {
                 setCurrentSkeletonId={setCurrentSkeletonId}
                 setCurrentBboxId={setCurrentBboxId}
                 showKeypointLabels={showKeypointLabels}
+                onPrevFrame={handlePrevFrame}
+                onNextFrame={handleNextFrame}
+                totalFrames={totalFrames}
+                zoomState={zoomState}
+                setZoomState={setZoomState}
                 ref={videoPlayerRef}
               />
             )}
